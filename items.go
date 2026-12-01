@@ -35,18 +35,45 @@ func (s *State) ensureItemMaps() {
 }
 
 // maybeScanItems は前回から itemScanInterval 以上たっていれば、新しい課題・小テストを探す。
-// 失敗しても締切通知は止めない（次の確認は 1 時間後）。
+// 失敗しても締切通知は止めない。失敗したときは 5 分後から、続けて失敗するたびに間隔を倍にして（上限 1 時間）やり直す。
 func (a *App) maybeScanItems(ctx context.Context, now time.Time) {
 	if a.items == nil {
 		return
 	}
-	if a.state.LastScan != 0 && now.Sub(time.Unix(a.state.LastScan, 0)) < itemScanInterval {
+	st := a.state
+	if st.ScanFailures > 0 {
+		if now.Sub(time.Unix(st.LastScanTry, 0)) < scanBackoff(st.ScanFailures) {
+			return
+		}
+	} else if st.LastScan != 0 && now.Sub(time.Unix(st.LastScan, 0)) < itemScanInterval {
 		return
 	}
-	a.state.LastScan = now.Unix()
+	st.LastScanTry = now.Unix()
 	if err := a.scanItems(ctx, now); err != nil {
-		log.Printf("新しい課題の確認に失敗: %v", err)
+		st.ScanFailures++
+		log.Printf("新しい課題の確認に失敗（%d 回続けて）: %v", st.ScanFailures, err)
+		if a.cfg.StateFile != "" { // 再起動してもやり直しの間隔を守れるように保存する
+			if err := st.save(a.cfg.StateFile); err != nil {
+				log.Printf("状態の保存に失敗: %v", err)
+			}
+		}
+		return
 	}
+	st.LastScan = now.Unix()
+	st.ScanFailures = 0
+}
+
+// scanBackoff は、確認に続けて失敗したときの、次に確認するまでの間隔。
+// 5 分から倍にして、itemScanInterval（1 時間）を超えない。
+func scanBackoff(failures int) time.Duration {
+	d := 5 * time.Minute
+	for i := 1; i < failures && d < itemScanInterval; i++ {
+		d *= 2
+	}
+	if d > itemScanInterval {
+		d = itemScanInterval
+	}
+	return d
 }
 
 // scanItems は履修中の全コースの課題・小テストを調べ、初めて見るものを通知する。
@@ -124,18 +151,32 @@ func (a *App) scanItems(ctx context.Context, now time.Time) error {
 	}
 
 	sort.SliceStable(fresh, func(i, j int) bool { return fresh[i].Modified < fresh[j].Modified })
+	// 1 件の送信に失敗しても、残りは送る。失敗した分は記録しないので、次の確認でもう一度送る。
+	// 送れた分はその都度保存する（途中で止まっても、同じ通知を重ねて送りにくくする。保存前に止まれば重複しうる）。
+	var sendErr error
 	for _, it := range fresh {
 		msg, inf := a.newItemMessage(it, now, a.registerFunc())
 		if err := a.out.Send(ctx, msg); err != nil {
 			if inf != nil {
 				_ = a.inferred.Remove(inf.Key()) // 次の確認でやり直す
 			}
-			return err // 記録しないので、次の確認でもう一度送る
+			if errors.Is(err, ErrInvalidToken) || ctx.Err() != nil {
+				return err
+			}
+			if sendErr == nil {
+				sendErr = err
+			}
+			continue
 		}
 		st.KnownItems[it.Key()] = true
 		log.Printf("新しい%s: %s", it.KindLabel(), it.Name)
+		if a.cfg.StateFile != "" {
+			if err := st.save(a.cfg.StateFile); err != nil {
+				log.Printf("状態の保存に失敗: %v", err)
+			}
+		}
 	}
-	return nil
+	return sendErr
 }
 
 // newItemMessage は新しい課題・小テストの通知文を作る。

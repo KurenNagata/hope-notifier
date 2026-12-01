@@ -61,6 +61,10 @@ func previewNewItems(ctx context.Context, w io.Writer, cfg *Config, src previewS
 	if err != nil {
 		return err
 	}
+	if len(courses) == 0 {
+		fmt.Fprintln(w, "履修中のコースがありません。")
+		return nil
+	}
 	var ids []int
 	names := map[int]string{}
 	for _, c := range courses {

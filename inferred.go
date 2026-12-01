@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // Inferred は、HOPE 上の締切が未設定の課題について、説明文から読み取って登録した締切。
@@ -234,8 +235,7 @@ func (a *App) InferredCommand(text string) (string, bool) {
 // inferredListText は、締切がこれから先の推定締切の一覧。
 func (a *App) inferredListText() string {
 	now := a.now()
-	var b strings.Builder
-	n := 0
+	var lines []string
 	for _, x := range a.inferred.Snapshot() {
 		if !time.Unix(x.Due, 0).After(now) {
 			continue
@@ -245,16 +245,43 @@ func (a *App) inferredListText() string {
 			line = fmt.Sprintf("%d. **%s** — %s（%s）%s\n　HOPE 上の締切は %s。根拠: 「%s」\n", x.Num, a.formatDue(time.Unix(x.Due, 0)), x.Name, x.Course, x.Label(),
 				a.formatDue(time.Unix(x.HopeDue, 0)), x.Source)
 		}
-		if b.Len()+len(line) > 1700 { // Discord の 2000 文字制限
-			b.WriteString("…（多いため省略しました）\n")
-			break
-		}
-		n++
-		b.WriteString(line)
+		lines = append(lines, line)
 	}
-	if n == 0 {
+	if len(lines) == 0 {
 		return "説明文から推定した締切はありません。"
 	}
-	return "📋 説明文から推定した締切（※HOPE 上の締切ではありません）\n" + b.String() +
+	body, _, omitted := limitList(lines, 1700)
+	if !strings.HasSuffix(body, "\n") {
+		body += "\n"
+	}
+	if omitted > 0 {
+		body += fmt.Sprintf("…ほか %d 件（多いため省略しました）\n", omitted)
+	}
+	return "📋 説明文から推定した締切（※HOPE 上の締切ではありません）\n" + body +
 		"取り消すときは「推定削除 番号」と送ってください。"
+}
+
+func limitList(lines []string, maxRunes int) (text string, shown int, omitted int) {
+	if len(lines) == 0 {
+		return "", 0, 0
+	}
+	if maxRunes <= 0 {
+		return "", 0, len(lines)
+	}
+	var b strings.Builder
+	used := 0
+	for i, line := range lines {
+		n := utf8.RuneCountInString(line)
+		if i == 0 && n > maxRunes {
+			runes := []rune(line)
+			return string(runes[:maxRunes-1]) + "…", 1, len(lines) - 1
+		}
+		if used+n > maxRunes {
+			return b.String(), shown, len(lines) - i
+		}
+		b.WriteString(line)
+		used += n
+		shown++
+	}
+	return b.String(), shown, 0
 }

@@ -15,7 +15,7 @@ import (
 type discordSender struct{ s *discordgo.Session }
 
 func (d discordSender) Send(_ context.Context, channelID, text string, mentionUserIDs []string) (string, error) {
-	msg := &discordgo.MessageSend{Content: text, AllowedMentions: &discordgo.MessageAllowedMentions{Users: mentionUserIDs}}
+	msg := &discordgo.MessageSend{Content: text, AllowedMentions: mentionPolicy(mentionUserIDs)}
 	sent, err := d.s.ChannelMessageSendComplex(channelID, msg)
 	if err != nil {
 		return "", err
@@ -68,7 +68,7 @@ func startBot(ctx context.Context, cfg *Config, rem *Reminders, assignments func
 		_, err := s.ChannelMessageSendComplex(m.ChannelID, &discordgo.MessageSend{
 			Content:         reply,
 			Reference:       m.Reference(),
-			AllowedMentions: &discordgo.MessageAllowedMentions{RepliedUser: false},
+			AllowedMentions: mentionPolicy(nil),
 		})
 		if err != nil {
 			log.Printf("返信に失敗: %v", err)
@@ -129,4 +129,18 @@ func isAllDigits(s string) bool {
 		}
 	}
 	return true
+}
+
+func mentionPolicy(userIDs []string) *discordgo.MessageAllowedMentions {
+	var users []string
+	for _, id := range userIDs {
+		if id != "" {
+			users = append(users, id)
+		}
+	}
+	return &discordgo.MessageAllowedMentions{
+		Parse:       []discordgo.AllowedMentionType{},
+		Users:       users,
+		RepliedUser: false,
+	}
 }

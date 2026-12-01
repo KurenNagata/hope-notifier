@@ -25,6 +25,7 @@ type DeadlineCandidate struct {
 
 	mismatch bool // 括弧の曜日が日付と合わない
 	fixed    bool // 曜日に合わせて月を補正した
+	noAuto   bool // 「以降」など、締切ではない可能性が高いので自動登録しない
 }
 
 // DeadlineResult は説明文の読み取り結果。
@@ -159,6 +160,12 @@ func ExtractDeadline(introHTML string, base, now time.Time, loc *time.Location) 
 			if next := []rune(sentence[m[1]:]); len(next) > 0 && strings.ContainsRune("間後前内目", next[0]) && m[1] == m[3] {
 				continue
 			}
+			// 日付のすぐ後ろに「開始」が続くときは開始日なので候補にしない
+			after := strings.TrimSpace(sentence[m[1]:])
+			if strings.HasPrefix(after, "開始") {
+				continue
+			}
+			noAuto := strings.HasPrefix(after, "以降")
 			if strings.HasSuffix(before, "毎") || strings.HasSuffix(before, "毎週") {
 				continue
 			}
@@ -176,7 +183,15 @@ func ExtractDeadline(introHTML string, base, now time.Time, loc *time.Location) 
 			}
 
 			hasTime := false
-			clock := group(4) + group(5)
+			g5 := group(5)
+			// 「2時限目」「3時間以内」の「2時」「3時」は時刻ではない
+			if strings.HasSuffix(g5, "時") {
+				if next := []rune(sentence[m[1]:]); len(next) > 0 && (next[0] == '限' || next[0] == '間') {
+					g5 = ""
+				}
+			}
+			rawClock := group(4) + g5
+			clock := rawClock
 			switch {
 			case group(6) != "":
 				clock, hasTime = "12:00", true
@@ -205,7 +220,7 @@ func ExtractDeadline(introHTML string, base, now time.Time, loc *time.Location) 
 			explicit := absolute && !reBareDay.MatchString(date)
 			mismatch, fixed := false, false
 			wdTime := t
-			if strings.HasPrefix(group(4)+group(5), "24") { // 「24:00」は前日の終わり
+			if strings.HasPrefix(rawClock, "24") { // 「24:00」は前日の終わり
 				wdTime = t.Add(-time.Minute)
 			}
 			if wd, ok := parenWeekday(group(2)); ok && wdTime.In(loc).Weekday() != wd {
@@ -229,16 +244,17 @@ func ExtractDeadline(introHTML string, base, now time.Time, loc *time.Location) 
 			}
 
 			c := DeadlineCandidate{At: t, Sentence: truncate(sentence, 60), Keyword: nearKeyword(sentence, m[0], m[1]),
-				Explicit: explicit, HasTime: hasTime, mismatch: mismatch, fixed: fixed}
+				Explicit: explicit, HasTime: hasTime, mismatch: mismatch, fixed: fixed, noAuto: noAuto}
 			if i, ok := byAt[t.Unix()]; ok {
 				old := &res.Candidates[i]
 				if c.Keyword && !old.Keyword {
 					old.Keyword, old.Sentence = true, c.Sentence
 				}
-				old.Explicit = old.Explicit || c.Explicit
+				old.mismatch = old.mismatch || c.mismatch
+				old.Explicit = (old.Explicit || c.Explicit) && !old.mismatch
 				old.HasTime = old.HasTime || c.HasTime
-				old.mismatch = old.mismatch && c.mismatch
 				old.fixed = old.fixed && c.fixed
+				old.noAuto = old.noAuto || c.noAuto
 				continue
 			}
 			byAt[t.Unix()] = len(res.Candidates)
@@ -257,7 +273,7 @@ func ExtractDeadline(introHTML string, base, now time.Time, loc *time.Location) 
 		res.Candidates[i].Note = res.Candidates[i].note()
 	}
 	if len(withKW) == 1 {
-		if c := res.Candidates[withKW[0]]; c.Keyword && c.Explicit && c.HasTime {
+		if c := res.Candidates[withKW[0]]; c.Keyword && c.Explicit && c.HasTime && !c.noAuto {
 			res.Picked = &c
 		}
 	}
@@ -292,7 +308,22 @@ var reKeywordTime = regexp.MustCompile(`(?:締切|締め切り|〆切|期限|期
 
 // keywordTime は文の中の「締切」「期限」の直後にある時刻を返す。時刻が複数あるときは使わない。
 func keywordTime(sentence string) (string, bool) {
-	ms := reKeywordTime.FindAllStringSubmatch(sentence, -1)
+	var ms [][]string
+	for _, idx := range reKeywordTime.FindAllStringSubmatchIndex(sentence, -1) {
+		// 「2時限目」「3時間以内」の「2時」「3時」は時刻ではない
+		if idx[7] >= 0 && strings.HasSuffix(sentence[idx[6]:idx[7]], "時") {
+			if next := []rune(sentence[idx[1]:]); len(next) > 0 && (next[0] == '限' || next[0] == '間') {
+				continue
+			}
+		}
+		m := make([]string, 5)
+		for g := 0; g < 5; g++ {
+			if idx[2*g] >= 0 {
+				m[g] = sentence[idx[2*g]:idx[2*g+1]]
+			}
+		}
+		ms = append(ms, m)
+	}
 	if len(ms) != 1 {
 		return "", false
 	}

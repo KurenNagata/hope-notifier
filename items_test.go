@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -14,11 +16,20 @@ type fakeItems struct {
 	quizzes   []Item
 	submitted map[int]bool // 課題 ID
 	attempted map[int]bool // 小テスト ID
+
+	coursesErr error // 非 nil なら EnrolledCourses が失敗する
+	calls      int   // EnrolledCourses を呼んだ回数
 }
 
-func (f *fakeItems) EnrolledCourses(context.Context, int) ([]Course, error) { return f.courses, nil }
-func (f *fakeItems) Assignments(context.Context, []int) ([]Item, error)     { return f.assigns, nil }
-func (f *fakeItems) Quizzes(context.Context, []int) ([]Item, error)         { return f.quizzes, nil }
+func (f *fakeItems) EnrolledCourses(context.Context, int) ([]Course, error) {
+	f.calls++
+	if f.coursesErr != nil {
+		return nil, f.coursesErr
+	}
+	return f.courses, nil
+}
+func (f *fakeItems) Assignments(context.Context, []int) ([]Item, error) { return f.assigns, nil }
+func (f *fakeItems) Quizzes(context.Context, []int) ([]Item, error)     { return f.quizzes, nil }
 func (f *fakeItems) AssignSubmitted(_ context.Context, id, _ int) (bool, error) {
 	return f.submitted[id], nil
 }
@@ -350,5 +361,178 @@ func TestNewItemMessageOnlyStrictMatchesAreRegistered(t *testing.T) {
 				t.Errorf("登録していない旨が無い:\n%s", msg.Description)
 			}
 		})
+	}
+}
+
+// 取得（コース一覧）に失敗したら、1 時間待たずに短い間隔でやり直す。成功した時刻（LastScan）は進めない。
+func TestScanFetchFailureRetriesSoonWithBackoff(t *testing.T) {
+	fi := &fakeItems{courses: []Course{{ID: 10, FullName: "A"}}, assigns: []Item{assign(1, 101, 10, "A1", "", 0)}}
+	app, rec, now := newItemsApp(t, fi)
+	ctx := context.Background()
+	app.maybeScanItems(ctx, *now) // 初回（記録のみ）
+	okAt := app.state.LastScan
+	if okAt == 0 {
+		t.Fatal("成功したら LastScan が進むはず")
+	}
+
+	fi.assigns = append(fi.assigns, assign(2, 102, 10, "A2", "", 0))
+	fi.coursesErr = errors.New("HOPE に接続できません")
+	t1 := now.Add(61 * time.Minute)
+	app.maybeScanItems(ctx, t1) // 失敗
+	if app.state.LastScan != okAt {
+		t.Fatalf("失敗では LastScan を進めない: %d → %d", okAt, app.state.LastScan)
+	}
+	calls := fi.calls
+
+	app.maybeScanItems(ctx, t1.Add(4*time.Minute))
+	if fi.calls != calls {
+		t.Fatal("失敗の直後（5 分未満）は、まだ確認しない")
+	}
+	app.maybeScanItems(ctx, t1.Add(6*time.Minute)) // 2 回目の失敗
+	if fi.calls != calls+1 {
+		t.Fatalf("5 分たったら確認し直す: calls=%d want %d", fi.calls, calls+1)
+	}
+	calls = fi.calls
+	app.maybeScanItems(ctx, t1.Add(6*time.Minute).Add(9*time.Minute))
+	if fi.calls != calls {
+		t.Fatal("2 回続けて失敗したら、間隔を広げる（10 分未満では確認しない）")
+	}
+
+	fi.coursesErr = nil
+	app.maybeScanItems(ctx, t1.Add(6*time.Minute).Add(11*time.Minute)) // 回復
+	if len(rec.msgs) != 1 {
+		t.Fatalf("回復したら新しい課題を通知する: %d", len(rec.msgs))
+	}
+	if app.state.LastScan == okAt {
+		t.Fatal("成功したら LastScan が進むはず")
+	}
+	calls = fi.calls
+	app.maybeScanItems(ctx, t1.Add(6*time.Minute).Add(11*time.Minute).Add(10*time.Minute))
+	if fi.calls != calls {
+		t.Fatal("成功した後は、通常の間隔（1 時間）に戻る")
+	}
+}
+
+// 何度失敗しても、やり直しの間隔は 1 時間（通常の間隔）を超えない。
+func TestScanBackoffIsCappedAtInterval(t *testing.T) {
+	fi := &fakeItems{courses: []Course{{ID: 10, FullName: "A"}}, coursesErr: errors.New("接続できません")}
+	app, _, now := newItemsApp(t, fi)
+	ctx := context.Background()
+	at := *now
+	for i := 0; i < 12; i++ {
+		app.maybeScanItems(ctx, at)
+		at = at.Add(itemScanInterval) // 常に 1 時間後
+	}
+	calls := fi.calls
+	app.maybeScanItems(ctx, at)
+	if fi.calls != calls+1 {
+		t.Fatal("多数回失敗した後でも、1 時間たてば必ず確認する")
+	}
+}
+
+// 古い形式の state.json（last_scan だけがあり、失敗回数などの項目がない）でも動く。
+func TestScanOldStateFormat(t *testing.T) {
+	var st State
+	if err := json.Unmarshal([]byte(`{"sent":{},"last_scan":1000,"known_courses":{"10":true},"known_items":{"assign:1":true}}`), &st); err != nil {
+		t.Fatal(err)
+	}
+	fi := &fakeItems{courses: []Course{{ID: 10, FullName: "A"}}, assigns: []Item{assign(1, 101, 10, "A1", "", 0)}}
+	app, rec, now := newItemsApp(t, fi)
+	app.state = &st
+	app.maybeScanItems(context.Background(), *now) // last_scan は大昔なので確認する
+	if fi.calls != 1 || len(rec.msgs) != 0 {
+		t.Fatalf("古い形式でも確認でき、既知の課題は通知しない: calls=%d msgs=%d", fi.calls, len(rec.msgs))
+	}
+}
+
+type failTitleNotifier struct {
+	failName string
+	failed   bool
+	rec      *recorder
+}
+
+func (n *failTitleNotifier) Send(ctx context.Context, m Message) error {
+	if !n.failed && strings.Contains(m.Title, n.failName) {
+		n.failed = true
+		return errors.New("送信失敗")
+	}
+	return n.rec.Send(ctx, m)
+}
+
+// 2 件のうち 1 件目の送信に失敗しても、2 件目は送る。失敗した 1 件目は次の確認で 1 回だけ送り、送れたものは重複して送らない。
+func TestScanPartialSendFailureRetriesOnlyFailed(t *testing.T) {
+	fi := &fakeItems{courses: []Course{{ID: 10, FullName: "A"}}, assigns: []Item{assign(1, 101, 10, "A1", "", 0)}}
+	app, _, now := newItemsApp(t, fi)
+	ctx := context.Background()
+	if err := app.scanItems(ctx, *now); err != nil {
+		t.Fatal(err)
+	}
+	a2, a3 := assign(2, 102, 10, "A2", "", 0), assign(3, 103, 10, "A3", "", 0)
+	a2.Modified, a3.Modified = now.Unix()+1, now.Unix()+2
+	fi.assigns = append(fi.assigns, a2, a3)
+
+	rec := &recorder{}
+	app.out = &failTitleNotifier{failName: "A2", rec: rec}
+	if err := app.scanItems(ctx, *now); err == nil {
+		t.Fatal("送信に失敗した分があるので、エラーを返すはず")
+	}
+	if len(rec.msgs) != 1 || !strings.Contains(rec.msgs[0].Title, "A3") {
+		t.Fatalf("失敗した A2 の後ろの A3 は送る: %+v", rec.msgs)
+	}
+	if err := app.scanItems(ctx, *now); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.msgs) != 2 || !strings.Contains(rec.msgs[1].Title, "A2") {
+		t.Fatalf("A2 だけをやり直し、A3 は重複して送らない: %+v", rec.msgs)
+	}
+}
+
+type tokenExpiredNotifier struct{ calls int }
+
+func (n *tokenExpiredNotifier) Send(context.Context, Message) error {
+	n.calls++
+	return ErrInvalidToken
+}
+
+// トークン切れのときは、残りを試さずにすぐ返す。
+func TestScanInvalidTokenStopsSending(t *testing.T) {
+	fi := &fakeItems{courses: []Course{{ID: 10, FullName: "A"}}, assigns: []Item{assign(1, 101, 10, "A1", "", 0)}}
+	app, _, now := newItemsApp(t, fi)
+	ctx := context.Background()
+	if err := app.scanItems(ctx, *now); err != nil {
+		t.Fatal(err)
+	}
+	fi.assigns = append(fi.assigns, assign(2, 102, 10, "A2", "", 0), assign(3, 103, 10, "A3", "", 0))
+	n := &tokenExpiredNotifier{}
+	app.out = n
+	if err := app.scanItems(ctx, *now); !errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("ErrInvalidToken を返すはず: %v", err)
+	}
+	if n.calls != 1 {
+		t.Fatalf("トークン切れでは 1 件目で止める: calls=%d", n.calls)
+	}
+}
+
+// 送れた分は state.json に保存され、読み直しても再送されない。失敗した分は残る。
+func TestScanSavesSentItemsToStateFile(t *testing.T) {
+	fi := &fakeItems{courses: []Course{{ID: 10, FullName: "A"}}, assigns: []Item{assign(1, 101, 10, "A1", "", 0)}}
+	app, _, now := newItemsApp(t, fi)
+	app.cfg.StateFile = filepath.Join(t.TempDir(), "state.json")
+	ctx := context.Background()
+	if err := app.scanItems(ctx, *now); err != nil {
+		t.Fatal(err)
+	}
+	a2, a3 := assign(2, 102, 10, "A2", "", 0), assign(3, 103, 10, "A3", "", 0)
+	a2.Modified, a3.Modified = now.Unix()+1, now.Unix()+2
+	fi.assigns = append(fi.assigns, a2, a3)
+	app.out = &failTitleNotifier{failName: "A2", rec: &recorder{}}
+	_ = app.scanItems(ctx, *now)
+
+	st, err := loadState(app.cfg.StateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.KnownItems["assign:3"] || st.KnownItems["assign:2"] {
+		t.Fatalf("送れた A3 だけが保存されているはず: %+v", st.KnownItems)
 	}
 }

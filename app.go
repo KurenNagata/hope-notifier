@@ -30,9 +30,11 @@ type State struct {
 	TokenAlerted bool                `json:"token_alerted"`     // トークン切れを通知済みか
 
 	// 新しい課題・小テストの検知（items.go）
-	KnownCourses map[int]bool    `json:"known_courses"` // 見たことのあるコース ID
-	KnownItems   map[string]bool `json:"known_items"`   // 見たことのある課題・小テスト（"assign:ID" / "quiz:ID"）
-	LastScan     int64           `json:"last_scan"`     // 最後に新しい課題を探した時刻 (unix)
+	KnownCourses map[int]bool    `json:"known_courses"`           // 見たことのあるコース ID
+	KnownItems   map[string]bool `json:"known_items"`             // 見たことのある課題・小テスト（"assign:ID" / "quiz:ID"）
+	LastScan     int64           `json:"last_scan"`               // 最後に新しい課題を探せた（成功した）時刻 (unix)
+	LastScanTry  int64           `json:"last_scan_try,omitempty"` // 最後に探そうとした時刻 (unix)
+	ScanFailures int             `json:"scan_failures,omitempty"` // 続けて失敗した回数
 }
 
 func loadState(path string) (*State, error) {

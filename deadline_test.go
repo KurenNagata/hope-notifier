@@ -118,3 +118,66 @@ func TestExtractDeadlineFromItemName(t *testing.T) {
 		t.Errorf("11/16 も候補に残るはず: %+v", res.Candidates)
 	}
 }
+
+// 時刻の読み取りと、同じ日時が複数回出てきたときの統合（レビュー指摘 #1・#3）。
+func TestExtractDeadlineTimeAndMerge(t *testing.T) {
+	loc := tokyo(t)
+	now := time.Date(2026, 11, 13, 10, 0, 0, 0, loc) // 金曜
+	nov := func(d, h, m int) time.Time { return time.Date(2026, 11, d, h, m, 0, 0, loc) }
+	var none time.Time
+
+	tests := []struct {
+		name   string
+		intro  string
+		picked time.Time // ゼロなら自動登録されない
+		ncand  int
+		first  time.Time // ゼロでなければ、最初の候補の日時
+		note   string    // 最初の候補の補足に含まれるはずの文字列
+	}{
+		// 「時限」「時間」は時刻ではない
+		{"時限は時刻ではない", "11月20日(金) 2時限目までに提出", none, 1, nov(20, 23, 59), "時刻の記載なし"},
+		{"時間は時刻ではない", "11月20日(金) 3時間以内に提出", none, 1, nov(20, 23, 59), "時刻の記載なし"},
+		{"締切の語の直後の時限も時刻ではない", "11月20日(金) 締切は2時限目まで", none, 1, nov(20, 23, 59), "時刻の記載なし"},
+		{"締切の語の直後の時間も時刻ではない", "11月20日(金) 期限: 3時間以内", none, 1, nov(20, 23, 59), "時刻の記載なし"},
+		{"時刻が別にあれば時限は無視してそちらを使う", "11月20日(金) 17時までに提出（2時限目の授業後）", nov(20, 17, 0), 1, none, ""},
+		// 時刻の書き方
+		{"17時半", "11月20日(金) 17時半までに提出", nov(20, 17, 30), 1, none, ""},
+		{"17時30分", "11月20日(金) 17時30分までに提出", nov(20, 17, 30), 1, none, ""},
+		{"全角コロン", "11月20日(金) １７：３０までに提出", nov(20, 17, 30), 1, none, ""},
+		{"午後12時は昼の12時", "11月20日(金) 午後12時までに提出", nov(20, 12, 0), 1, none, ""},
+		{"午前12時は夜中の0時", "11月21日(土) 午前12時までに提出", nov(21, 0, 0), 1, none, ""},
+		{"午後5時30分", "11月20日(金) 午後5時30分までに提出", nov(20, 17, 30), 1, none, ""},
+		{"午前9時", "11月20日(金) 午前9時までに提出", nov(20, 9, 0), 1, none, ""},
+		{"午後5:30", "11月20日(金) 午後5:30までに提出", nov(20, 17, 30), 1, none, ""},
+		// 「開始」が日付のすぐ後ろにあるときは、締切ではなく開始日
+		{"開始日は締切の候補にしない", "11月16日開始。11月20日(金) 17時までに提出", nov(20, 17, 0), 1, none, ""},
+		{"開始が離れていても締切は有効", "11月20日(金) 17時までに提出。11月25日に採点を開始します", nov(20, 17, 0), 2, none, ""},
+		// 「以降」は締切ではない可能性が高いので、候補にだけ残す
+		{"以降は自動登録しない", "11月20日(金) 17時以降に提出可", none, 1, nov(20, 17, 0), ""},
+		// 同じ日時が複数回出てくるとき
+		{"曜日が合わない記載が1つでもあれば自動登録しない", "11月20日(土) 17時までに提出。11月20日 17時が締切です", none, 1, nov(20, 17, 0), "曜日が合いません"},
+		{"曜日なしの記載と合う記載は統合しても自動登録できる", "11月20日 17時までに提出。11月20日(金) 17時が締切です", nov(20, 17, 0), 1, none, ""},
+		{"曜日なしだけでも月日と時刻があれば自動登録できる", "11月20日 17時までに提出", nov(20, 17, 0), 1, none, ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			res := ExtractDeadline(tc.intro, now, now, loc)
+			if tc.picked.IsZero() {
+				if res.Picked != nil {
+					t.Errorf("自動登録されないはずが、%v が選ばれた", res.Picked.At)
+				}
+			} else if res.Picked == nil || !res.Picked.At.Equal(tc.picked) {
+				t.Errorf("Picked = %v, want %v（候補: %+v）", res.Picked, tc.picked, res.Candidates)
+			}
+			if len(res.Candidates) != tc.ncand {
+				t.Fatalf("候補の数 = %d, want %d: %+v", len(res.Candidates), tc.ncand, res.Candidates)
+			}
+			if !tc.first.IsZero() && !res.Candidates[0].At.Equal(tc.first) {
+				t.Errorf("最初の候補 = %v, want %v", res.Candidates[0].At, tc.first)
+			}
+			if tc.note != "" && !strings.Contains(res.Candidates[0].Note, tc.note) {
+				t.Errorf("補足 %q に %q が含まれていない", res.Candidates[0].Note, tc.note)
+			}
+		})
+	}
+}

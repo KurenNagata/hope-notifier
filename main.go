@@ -45,6 +45,15 @@ func main() {
 	previewNew := flag.Int("preview-new", 0, "最近の課題・小テスト N 件の通知文と読み取った締切を表示する（状態ファイルは書き換えない）")
 	flag.Usage = func() { fmt.Fprint(os.Stderr, usage) }
 	flag.Parse()
+	previewNewSpecified := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "preview-new" {
+			previewNewSpecified = true
+		}
+	})
+	if err := validatePreviewNew(previewNewSpecified, *previewNew); err != nil {
+		log.Fatal(err)
+	}
 
 	if err := loadDotEnv(*envPath); err != nil {
 		log.Fatalf("%s を読み込めません: %v", *envPath, err)
@@ -290,4 +299,11 @@ func upsertEnv(path, key, value string) error {
 		lines = append(lines, key+"="+value, "")
 	}
 	return os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o600)
+}
+
+func validatePreviewNew(specified bool, n int) error {
+	if specified && n <= 0 {
+		return errors.New("-preview-new には 1 以上の数を指定してください")
+	}
+	return nil
 }

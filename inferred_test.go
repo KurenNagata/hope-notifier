@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func sampleInferred(id int, due time.Time) Inferred {
@@ -277,5 +278,117 @@ func TestClassifyItem(t *testing.T) {
 	res.Picked.At = h.Add(-time.Hour)
 	if got := classifyItem(it, res); got != cmpMismatch {
 		t.Errorf("1 時間違い: %s", got)
+	}
+}
+
+func TestLimitList(t *testing.T) {
+	tests := []struct {
+		name        string
+		lines       []string
+		maxRunes    int
+		wantText    string
+		wantShown   int
+		wantOmitted int
+	}{
+		{
+			name:        "empty",
+			lines:       nil,
+			maxRunes:    10,
+			wantText:    "",
+			wantShown:   0,
+			wantOmitted: 0,
+		},
+		{
+			name:        "single_fits",
+			lines:       []string{"あいう\n"},
+			maxRunes:    10,
+			wantText:    "あいう\n",
+			wantShown:   1,
+			wantOmitted: 0,
+		},
+		{
+			name:        "exact_max_runes",
+			lines:       []string{"あいう", "えお"},
+			maxRunes:    5,
+			wantText:    "あいうえお",
+			wantShown:   2,
+			wantOmitted: 0,
+		},
+		{
+			name:        "over_by_one_rune",
+			lines:       []string{"あいうえおか"},
+			maxRunes:    5,
+			wantText:    "あいうえ…",
+			wantShown:   1,
+			wantOmitted: 0,
+		},
+		{
+			name:        "first_extremely_long_japanese",
+			lines:       []string{strings.Repeat("あ", 2000), "次の行"},
+			maxRunes:    100,
+			wantText:    strings.Repeat("あ", 99) + "…",
+			wantShown:   1,
+			wantOmitted: 1,
+		},
+		{
+			name:        "emoji_counted_by_rune",
+			lines:       []string{"📋🎯✅", "📌🎉"},
+			maxRunes:    5,
+			wantText:    "📋🎯✅📌🎉",
+			wantShown:   2,
+			wantOmitted: 0,
+		},
+		{
+			name:        "emoji_truncated_by_rune",
+			lines:       []string{"📋🎯✅📌🎉🚀"},
+			maxRunes:    5,
+			wantText:    "📋🎯✅📌…",
+			wantShown:   1,
+			wantOmitted: 0,
+		},
+		{
+			name:        "overflow_from_second_onward",
+			lines:       []string{"あいう\n", "えおか\n", "きくけ\n"},
+			maxRunes:    10,
+			wantText:    "あいう\nえおか\n",
+			wantShown:   2,
+			wantOmitted: 1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotText, gotShown, gotOmitted := limitList(tc.lines, tc.maxRunes)
+			if utf8.RuneCountInString(gotText) > tc.maxRunes {
+				t.Errorf("rune count = %d > maxRunes %d", utf8.RuneCountInString(gotText), tc.maxRunes)
+			}
+			if gotText != tc.wantText || gotShown != tc.wantShown || gotOmitted != tc.wantOmitted {
+				t.Errorf("limitList = (%q, %d, %d), want (%q, %d, %d)",
+					gotText, gotShown, gotOmitted, tc.wantText, tc.wantShown, tc.wantOmitted)
+			}
+		})
+	}
+}
+
+func TestInferredListTextLongSingleItem(t *testing.T) {
+	app, _, _ := newItemsApp(t, &fakeItems{})
+	loc := tokyo(t)
+	app.inferred = NewInferredStore("")
+	inf := sampleInferred(1, time.Date(2026, 11, 20, 17, 0, 0, 0, loc))
+	inf.Name = strings.Repeat("あ", 2000)
+	app.inferred.Add(inf)
+
+	got := app.inferredListText()
+	if strings.Contains(got, "説明文から推定した締切はありません") {
+		t.Errorf("1件あるのに「ありません」が含まれている:\n%s", got)
+	}
+	if !strings.Contains(got, "…") {
+		t.Errorf("切り詰めの「…」が含まれていない:\n%s", got)
+	}
+	if strings.Contains(got, "…取り消す") {
+		t.Errorf("切り詰めた行とフッターが改行なしでつながっている:\n%s", got)
+	}
+	if n := utf8.RuneCountInString(got); n > 2000 {
+		t.Errorf("%d 文字あり、Discord の上限 2000 を超える", n)
 	}
 }
